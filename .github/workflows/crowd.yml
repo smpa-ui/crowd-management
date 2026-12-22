@@ -1,0 +1,50 @@
+name: crowd
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '11,41 * * * *'
+permissions:
+  contents: write
+concurrency:
+  group: crowd
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+      - env:
+          KEY: ${{ secrets.SEOUL_API_KEY }}
+        run: |
+          cat > /tmp/c.mjs <<'X'
+          import {execSync as x} from 'node:child_process';
+          import fs from 'node:fs';
+          const C=['POI003','POI115','POI004','POI068','POI007','POI014'],K=(process.env.KEY||'').trim();
+          const B=process.env.API||'http://openapi.seoul.go.kr:8088',N=+(process.env.LOOPS||110),W=+(process.env.WAIT||180000);
+          const END=Date.parse('2026-12-27T00:00:00+09:00'),T=/^\d{4}-\d\d-\d\d \d\d:\d\d/;
+          const sl=m=>new Promise(r=>setTimeout(r,m)),sh=c=>x(c,{encoding:'utf8',stdio:['ignore','pipe','pipe']});
+          let D={rec:{},fcst:{},err:{}};
+          try{sh('git fetch origin crowd-data');D=JSON.parse(sh('git show FETCH_HEAD:crowd.json'))}catch{}
+          async function one(c){for(let n=0;;n++)try{
+            if(!K)throw Error('SEOUL_API_KEY 미등록');
+            const r=await fetch(`${B}/${encodeURIComponent(K)}/json/citydata_ppltn/1/5/${c}`,{signal:AbortSignal.timeout(15000)});
+            const j=await r.json(),R=j.RESULT||{},p=(Object.values(j).find(v=>Array.isArray(v)&&v[0]?.AREA_CD)||[])[0];
+            if(!p)throw Error(`${R['RESULT.MESSAGE']||R.MESSAGE||'자료 없음'} [${R['RESULT.CODE']||R.CODE||r.status}]`);
+            if(p.AREA_CD!==c||!T.test(p.PPLTN_TIME)||!(+p.AREA_PPLTN_MAX>0))throw Error('자료 형식 오류');
+            (D.rec[c]??={})[p.PPLTN_TIME.slice(0,16)]=[+p.AREA_PPLTN_MIN,+p.AREA_PPLTN_MAX,p.AREA_CONGEST_LVL,p.REPLACE_YN==='Y'?1:0];
+            const f=Array.isArray(p.FCST_PPLTN)?p.FCST_PPLTN:p.FCST_PPLTN?.FCST_PPLTN||[];
+            D.fcst[c]=f.map(v=>[v.FCST_TIME.slice(0,16),+v.FCST_PPLTN_MIN,+v.FCST_PPLTN_MAX,v.FCST_CONGEST_LVL]);
+            delete D.err[c];return;
+          }catch(e){if(n<2){await sl(W/60);continue}D.err[c]=/fetch|abort|timeout|JSON/i.test(e.name+e.message)?'서울시 서버 응답 없음':e.message;console.log(c,D.err[c]);return}}
+          sh('git config user.name crowd-bot && git config user.email crowd-bot@users.noreply.github.com');
+          for(let i=0;i<N&&Date.now()<END;i++){
+            const t=Date.now();await Promise.all(C.map(one));D.updated=Date.now();
+            fs.writeFileSync('/tmp/crowd.json',JSON.stringify(D));
+            try{const b=sh('git hash-object -w /tmp/crowd.json').trim();
+              const tr=x('git mktree',{input:`100644 blob ${b}\tcrowd.json\n`,encoding:'utf8'}).trim();
+              const cm=sh(`git commit-tree ${tr} -m data`).trim();sh(`git push -f origin ${cm}:refs/heads/crowd-data`);
+              console.log(new Date().toISOString(),'저장',6-Object.keys(D.err).length+'/6')}catch(e){console.log('저장 실패',e.message)}
+            if(i<N-1)await sl(Math.max(0,W-(Date.now()-t)));
+          }
+          X
+          node /tmp/c.mjs
